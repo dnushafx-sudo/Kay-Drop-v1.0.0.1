@@ -1,0 +1,8 @@
+# Used by the GitHub build:  dart run flutter_launcher_icons -f flutter_launcher_icons-android.yaml
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "assets/icon/icon.png"
+  min_sdk_android: 21
+  adaptive_icon_background: "#101312"
+  adaptive_icon_foreground: "assets/icon/icon_foreground.png"

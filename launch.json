@@ -1,0 +1,7 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    { "name": "KAY Drop (debug)", "request": "launch", "type": "dart" },
+    { "name": "KAY Drop (release)", "request": "launch", "type": "dart", "flutterMode": "release" }
+  ]
+}

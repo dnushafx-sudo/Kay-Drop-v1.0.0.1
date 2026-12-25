@@ -1,0 +1,208 @@
+# Builds KAY Drop for Windows + Android and, for tags like v1.1.0+2, publishes a GitHub Release
+# with checksums. The in-app updater reads exactly these release assets.
+#
+#   Test build:   Actions tab > "Build & Release" > Run workflow  (artifacts only)
+#   Real release: bump `version:` in pubspec.yaml, then  git tag v1.1.0+2 && git push origin v1.1.0+2
+name: Build & Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable }
+
+      - name: Stamp version into the app
+        id: ver
+        shell: pwsh
+        run: |
+          $line = (Select-String -Path pubspec.yaml -Pattern '^version:\s*(\S+)').Matches[0].Groups[1].Value
+          $parts = $line.Split('+')
+          $ver = $parts[0]
+          $build = if ($parts.Length -gt 1) { $parts[1] } else { '0' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME.TrimStart('v') -ne $line) {
+            throw "Tag $env:GITHUB_REF_NAME does not match pubspec version $line"
+          }
+          @(
+            "const String kAppVersion = '$ver';",
+            "const int kBuildNumber = $build;",
+            "const String kGithubRepo = '${{ github.repository }}';",
+            "const String kSponsorUrl = '${{ vars.SPONSOR_URL }}';"
+          ) | Set-Content -Encoding utf8 lib/version.dart
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Generate Windows runner
+        shell: pwsh
+        run: |
+          flutter create --platforms=windows --org com.kay --project-name kay_drop .
+          Remove-Item test -Recurse -ErrorAction SilentlyContinue
+          (Get-Content windows\runner\main.cpp) -replace 'L"kay_drop"', 'L"KAY Drop"' | Set-Content windows\runner\main.cpp
+
+      - run: flutter pub get
+      - name: Generate app icon (Windows)
+        run: dart run flutter_launcher_icons -f flutter_launcher_icons-windows.yaml
+        continue-on-error: true
+      - name: Analyze (errors show up in the log)
+        run: flutter analyze
+        continue-on-error: true
+      - run: flutter build windows --release
+
+      - name: Package (portable zip + installer)
+        shell: pwsh
+        run: |
+          $ver = '${{ steps.ver.outputs.version }}'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath "dist\KAY-Drop-$ver-windows-portable.zip"
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ver = '${{ steps.ver.outputs.version }}'
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$ver" installer\kaydrop.iss
+          Rename-Item dist\KAY-Drop-Setup.exe "KAY-Drop-Setup-$ver.exe"
+
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/* }
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable }
+
+      - name: Stamp version into the app
+        id: ver
+        run: |
+          LINE=$(grep -E '^version:' pubspec.yaml | awk '{print $2}')
+          VER="${LINE%%+*}"
+          BUILD="${LINE#*+}"
+          if [ "$BUILD" = "$LINE" ]; then BUILD=0; fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "${GITHUB_REF_NAME#v}" != "$LINE" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match pubspec version $LINE"
+            exit 1
+          fi
+          cat > lib/version.dart <<EOF2
+          const String kAppVersion = '$VER';
+          const int kBuildNumber = $BUILD;
+          const String kGithubRepo = '${{ github.repository }}';
+          const String kSponsorUrl = '${{ vars.SPONSOR_URL }}';
+          EOF2
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Android runner + apply KAY Drop config
+        run: |
+          flutter create --platforms=android --org com.kay --project-name kay_drop .
+          rm -rf test
+          cp platform/android/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/kotlin/com/kay/kay_drop android/app/src/main/res/xml
+          cp platform/android/MainActivity.kt android/app/src/main/kotlin/com/kay/kay_drop/MainActivity.kt
+          cp platform/android/TransferService.kt android/app/src/main/kotlin/com/kay/kay_drop/TransferService.kt
+          cp platform/android/res/xml/file_paths.xml android/app/src/main/res/xml/file_paths.xml
+
+      - name: Force compileSdk 36 on all plugins (fixes AAR metadata errors)
+        run: |
+          if [ -f android/build.gradle.kts ]; then
+          cat >> android/build.gradle.kts <<'GRADLE'
+
+          subprojects {
+              fun bumpCompileSdk() {
+                  val ext = extensions.findByName("android") ?: return
+                  try {
+                      val getter = ext.javaClass.methods.firstOrNull { it.name == "getCompileSdk" && it.parameterCount == 0 }
+                      val setter = ext.javaClass.methods.firstOrNull { it.name == "setCompileSdk" && it.parameterCount == 1 }
+                      getter?.setAccessible(true)
+                      setter?.setAccessible(true)
+                      val current = (getter?.invoke(ext) as? Int) ?: 0
+                      if (setter != null && current < 36) setter.invoke(ext, 36)
+                  } catch (e: Exception) {
+                      logger.warn("compileSdk override skipped for ${project.name}: $e")
+                  }
+              }
+              if (state.executed) bumpCompileSdk() else afterEvaluate { bumpCompileSdk() }
+          }
+          GRADLE
+          else
+          cat >> android/build.gradle <<'GRADLE'
+
+          subprojects {
+              afterEvaluate { p ->
+                  if (p.hasProperty('android') && p.android.hasProperty('compileSdkVersion')) {
+                      p.android { compileSdkVersion 36 }
+                  }
+              }
+          }
+          GRADLE
+          fi
+
+      - run: flutter pub get
+      - name: Generate app icon (Android)
+        run: dart run flutter_launcher_icons -f flutter_launcher_icons-android.yaml
+        continue-on-error: true
+      - name: Analyze (errors show up in the log)
+        run: flutter analyze
+        continue-on-error: true
+      - run: flutter build apk --release --split-per-abi
+
+      # Updates only install over an existing app when the APK is signed with the SAME key.
+      # Put your release keystore into the repository secrets (see RELEASING.md).
+      - name: Sign with the release keystore
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          VER='${{ steps.ver.outputs.version }}'
+          mkdir -p dist
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          if [ -n "$KS_B64" ]; then echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"; fi
+          for apk in build/app/outputs/flutter-apk/app-*-release.apk; do
+            abi=$(basename "$apk" .apk | sed -E 's/^app-//; s/-release$//')
+            out="dist/KAY-Drop-$VER-android-$abi.apk"
+            if [ -n "$KS_B64" ]; then
+              "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KS_ALIAS" \
+                --ks-pass env:KS_PASS --key-pass env:KEY_PASS --out "$out" "$apk"
+              "$BT/apksigner" verify --print-certs "$out" | head -3
+            else
+              echo "::warning::No release keystore configured. This APK is signed with a throw-away key and can NOT update an installed copy (users must uninstall first)."
+              cp "$apk" "$out"
+            fi
+          done
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with: { name: android, path: dist/*.apk }
+
+  release:
+    needs: [windows, android]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums (the updater refuses downloads without them)
+        run: |
+          cd dist
+          sha256sum KAY-Drop-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

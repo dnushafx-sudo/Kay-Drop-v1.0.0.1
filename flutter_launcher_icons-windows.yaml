@@ -1,0 +1,9 @@
+# Used by the GitHub build:  dart run flutter_launcher_icons -f flutter_launcher_icons-windows.yaml
+flutter_launcher_icons:
+  android: false
+  ios: false
+  image_path: "assets/icon/icon.png"
+  windows:
+    generate: true
+    image_path: "assets/icon/icon.png"
+    icon_size: 256
